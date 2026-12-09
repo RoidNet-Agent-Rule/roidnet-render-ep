@@ -1,0 +1,82 @@
+name: render-episodes
+# Code and workflow only. Episode assets (plates, fonts, audio, composition source) are
+# pulled at runtime from the private asset repo with ASSET_TOKEN and never committed here.
+on:
+  workflow_dispatch:
+    inputs:
+      eps:
+        description: 'JSON list of episodes, e.g. ["E36"]'
+        default: '["E36"]'
+      conc:
+        description: 'remotion concurrency (4 = vCPU count on a public-repo runner)'
+        default: '4'
+permissions:
+  contents: read
+env:
+  SRC_REPO: RoidNet-Agent-Rule/scribble-remote-render
+jobs:
+  ep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        ep: ${{ fromJSON(inputs.eps) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Runner spec
+        run: |
+          CPU=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ *//')
+          MEM=$(free -m | awk '/Mem:/{print $2}')
+          DISK=$(df -h / | awk 'NR==2{print $2}')
+          echo "SPEC nproc=$(nproc) mem=${MEM}MB disk=${DISK} cpu=${CPU}" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Fetch episode assets from the private repo
+        env:
+          ASSET_TOKEN: ${{ secrets.ASSET_TOKEN }}
+        run: |
+          set -e
+          S=$(date +%s)
+          EP="${{ matrix.ep }}"
+          curl -sL -H "Authorization: Bearer $ASSET_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$SRC_REPO/zipball/main" -o /tmp/src.zip
+          unzip -q /tmp/src.zip -d /tmp/src
+          ROOT=$(ls -d /tmp/src/*/ | head -1)
+          cp -a "$ROOT/public" "$ROOT/src$EP" "$ROOT/finish.sh" .
+          mkdir -p out
+          if [ -f "$ROOT/out/mix_${EP}_long.flac" ]; then cp "$ROOT/out/mix_${EP}_long.flac" out/; else cp "$ROOT/out/mix_${EP}_long.wav" out/; fi
+          du -sh public "src$EP" out
+          echo "FETCH_SECONDS=$(( $(date +%s) - S ))" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Setup
+        run: |
+          S=$(date +%s)
+          npm ci --no-audit --no-fund
+          npx remotion browser ensure
+          echo "SETUP_SECONDS=$(( $(date +%s) - S ))" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Render full episode
+        run: |
+          S=$(date +%s)
+          EP="${{ matrix.ep }}"
+          LAST=$(python3 -c "import json;print(json.load(open('ep-last.json'))['$EP'])")
+          echo "ep=$EP frames=0-$LAST conc=${{ inputs.conc }}"
+          npx remotion render "src$EP/index.ts" Long "out/seg_0.mp4" --codec=h264 --crf=21 --pixel-format=yuv420p \
+            --concurrency=${{ inputs.conc }} --scale=0.6666666666666666 --muted --frames=0-$LAST 2>&1 | tail -c 2000
+          echo "RENDER_SECONDS=$(( $(date +%s) - S )) frames=0-$LAST ep=$EP" | tee -a "$GITHUB_STEP_SUMMARY"
+          ls -l out/seg_0.mp4
+      - name: Finish
+        run: |
+          S=$(date +%s)
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          bash finish.sh "$(echo ${{ matrix.ep }} | tr -d E)" 2>&1 | tail -c 2000
+          echo "FINISH_SECONDS=$(( $(date +%s) - S ))" | tee -a "$GITHUB_STEP_SUMMARY"
+          ls -l out/*_long_full.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.ep }}_full
+          path: |
+            out/${{ matrix.ep }}_long_full.mp4
+            out/parts
+          retention-days: 1
