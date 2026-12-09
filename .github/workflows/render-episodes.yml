@@ -85,11 +85,19 @@ jobs:
         run: |
           set -e
           S=$(date +%s)
+          # ffmpeg is not on the ubuntu-latest image (verified: the guard below fired on run 48346426544).
+          # Install it from the image's package index first, which is fast, and only run apt-get update
+          # if that fails. Never silently skip the mux: if ffmpeg is still missing the job fails loudly.
           if ! command -v ffmpeg >/dev/null 2>&1; then
-            echo "FATAL: ffmpeg is not present on this runner image; refusing to skip the mux step"
-            exit 1
+            echo "ffmpeg not on the image, installing from the package index"
+            sudo apt-get install -y -qq ffmpeg || {
+              echo "install without update failed, running apt-get update"
+              sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+            }
           fi
+          command -v ffmpeg >/dev/null 2>&1 || { echo "FATAL: ffmpeg is still missing; refusing to skip the mux step"; exit 1; }
           ffmpeg -version | head -1
+          echo "FFMPEG_INSTALL_SECONDS=$(( $(date +%s) - S ))" | tee -a "$GITHUB_STEP_SUMMARY"
           bash finish.sh "$(echo ${{ matrix.ep }} | tr -d E)" 2>&1 | tail -c 2000
           echo "FINISH_SECONDS=$(( $(date +%s) - S ))" | tee -a "$GITHUB_STEP_SUMMARY"
           ls -l out/*_long_full.mp4
