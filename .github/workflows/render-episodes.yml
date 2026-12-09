@@ -1,6 +1,8 @@
 name: render-episodes
 # Code and workflow only. Episode assets (plates, fonts, audio, composition source) are
 # pulled at runtime from the private asset repo with ASSET_TOKEN and never committed here.
+# Finished mp4s go to the private render-inbox repo as release assets, named with the episode
+# and the run id. No artifacts are uploaded, so the artifact allowance is never touched.
 on:
   workflow_dispatch:
     inputs:
@@ -14,6 +16,7 @@ permissions:
   contents: read
 env:
   SRC_REPO: RoidNet-Agent-Rule/scribble-remote-render
+  INBOX_REPO: RoidNet-Agent-Rule/render-inbox
 jobs:
   ep:
     runs-on: ubuntu-latest
@@ -57,11 +60,22 @@ jobs:
           npm ci --no-audit --no-fund
           npx remotion browser ensure
           echo "SETUP_SECONDS=$(( $(date +%s) - S ))" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Resolve last frame
+        run: |
+          set -e
+          EP="${{ matrix.ep }}"
+          LAST=$(node lastframe.mjs "src$EP/index.ts" 2>/dev/null || true)
+          if ! echo "$LAST" | grep -qE '^[0-9]+$'; then
+            LAST=$(python3 -c "import json;print(json.load(open('ep-last.json'))['$EP'])")
+            echo "frame count from ep-last.json fallback: $LAST"
+          else
+            echo "frame count from composition: $LAST"
+          fi
+          echo "LAST=$LAST" >> "$GITHUB_ENV"
       - name: Render full episode
         run: |
           S=$(date +%s)
           EP="${{ matrix.ep }}"
-          LAST=$(python3 -c "import json;print(json.load(open('ep-last.json'))['$EP'])")
           echo "ep=$EP frames=0-$LAST conc=${{ inputs.conc }}"
           npx remotion render "src$EP/index.ts" Long "out/seg_0.mp4" --codec=h264 --crf=21 --pixel-format=yuv420p \
             --concurrency=${{ inputs.conc }} --scale=0.6666666666666666 --muted --frames=0-$LAST 2>&1 | tail -c 2000
@@ -69,15 +83,48 @@ jobs:
           ls -l out/seg_0.mp4
       - name: Finish
         run: |
+          set -e
           S=$(date +%s)
-          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            echo "FATAL: ffmpeg is not present on this runner image; refusing to skip the mux step"
+            exit 1
+          fi
+          ffmpeg -version | head -1
           bash finish.sh "$(echo ${{ matrix.ep }} | tr -d E)" 2>&1 | tail -c 2000
           echo "FINISH_SECONDS=$(( $(date +%s) - S ))" | tee -a "$GITHUB_STEP_SUMMARY"
           ls -l out/*_long_full.mp4
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.ep }}_full
-          path: |
-            out/${{ matrix.ep }}_long_full.mp4
-            out/parts
-          retention-days: 1
+      - name: Upload to render-inbox release
+        env:
+          ASSET_TOKEN: ${{ secrets.ASSET_TOKEN }}
+        run: |
+          set -e
+          EP="${{ matrix.ep }}"
+          RUN="${{ github.run_id }}"
+          TAG="run-$RUN"
+          API="https://api.github.com/repos/$INBOX_REPO"
+          FILE="out/${EP}_long_full.mp4"
+          test -s "$FILE" || { echo "FATAL: $FILE missing"; exit 1; }
+          REL=$(curl -s -H "Authorization: Bearer $ASSET_TOKEN" "$API/releases/tags/$TAG")
+          RID=$(echo "$REL" | jq -r '.id // empty')
+          if [ -z "$RID" ]; then
+            curl -s -X POST -H "Authorization: Bearer $ASSET_TOKEN" -H "Accept: application/vnd.github+json" \
+              "$API/releases" -d "{\"tag_name\":\"$TAG\",\"name\":\"$TAG\",\"prerelease\":true,\"target_commitish\":\"main\",\"body\":\"Rendered episodes for workflow run $RUN\"}" > /tmp/rel.json
+            RID=$(jq -r '.id // empty' /tmp/rel.json)
+            if [ -z "$RID" ]; then
+              sleep 4
+              RID=$(curl -s -H "Authorization: Bearer $ASSET_TOKEN" "$API/releases/tags/$TAG" | jq -r '.id // empty')
+            fi
+          fi
+          test -n "$RID" || { echo "FATAL: could not create or find release $TAG"; exit 1; }
+          NAME="${EP}_long_full_run${RUN}.mp4"
+          S=$(date +%s)
+          RES=$(curl -s -X POST -H "Authorization: Bearer $ASSET_TOKEN" -H "Content-Type: video/mp4" \
+            --data-binary @"$FILE" "https://uploads.github.com/repos/$INBOX_REPO/releases/$RID/assets?name=$NAME")
+          STATE=$(echo "$RES" | jq -r '.state // empty')
+          echo "upload state=$STATE name=$NAME bytes=$(stat -c%s "$FILE") seconds=$(( $(date +%s) - S ))"
+          if [ "$STATE" != "uploaded" ]; then echo "$RES" | jq -r '.message // .errors // .' ; exit 1; fi
+          if [ -s out/parts/${EP}_manifest.txt ]; then
+            curl -s -X POST -H "Authorization: Bearer $ASSET_TOKEN" -H "Content-Type: text/plain" \
+              --data-binary @"out/parts/${EP}_manifest.txt" "https://uploads.github.com/repos/$INBOX_REPO/releases/$RID/assets?name=${EP}_manifest_run${RUN}.txt" > /dev/null
+          fi
+          echo "INBOX=https://github.com/$INBOX_REPO/releases/tag/$TAG" | tee -a "$GITHUB_STEP_SUMMARY"
