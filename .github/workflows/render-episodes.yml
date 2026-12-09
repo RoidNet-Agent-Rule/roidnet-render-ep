@@ -43,6 +43,7 @@ jobs:
           unzip -q /tmp/src.zip -d /tmp/src
           ROOT=$(ls -d /tmp/src/*/ | head -1)
           cp -a "$ROOT/public" "$ROOT/src$EP" "$ROOT/finish.sh" .
+          cp "$ROOT"/timing*.json . 2>/dev/null || true
           mkdir -p out
           if [ -f "$ROOT/out/mix_${EP}_long.flac" ]; then cp "$ROOT/out/mix_${EP}_long.flac" out/; else cp "$ROOT/out/mix_${EP}_long.wav" out/; fi
           du -sh public "src$EP" out
